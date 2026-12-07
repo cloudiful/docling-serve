@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Loader2 } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import { ConvertView } from "@/components/ConvertView";
 import { Header } from "@/components/Header";
@@ -25,7 +25,7 @@ export default function App() {
 
   const loading = capabilities.isPending || openapi.isPending;
   const error = capabilities.error ?? openapi.error;
-  const fields = optionFields(openapi.data ?? null);
+  const fields = useMemo(() => optionFields(openapi.data ?? null), [openapi.data]);
 
   const onApiKeyChange = () => {
     // Cancel and drop the task namespace before the new key applies: the raw

@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=quay.io/sclorg/python-312-c9s:c9s
+ARG BASE_IMAGE=quay.io/sclorg/python-314-minimal-c10s:c10s
 
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.4
 
@@ -19,7 +19,7 @@ ARG MIMALLOC_VERSION
 
 USER 0
 
-RUN dnf install -y --best --nodocs --setopt=install_weak_deps=False gcc gcc-c++ make cmake git
+RUN microdnf install -y --nodocs --setopt=install_weak_deps=0 gcc gcc-c++ make cmake git
 
 RUN git clone --depth 1 --branch ${MIMALLOC_VERSION} https://github.com/microsoft/mimalloc.git /opt/app-root/src/mimalloc
 
@@ -40,11 +40,14 @@ FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS ui
 
 WORKDIR /ui
 
+RUN apk add --no-cache git python3
+
+COPY scripts/fork_ts_client.py /scripts/fork_ts_client.py
 COPY ui/package.json ui/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 
 COPY ui/ ./
-RUN npm run build -- --outDir /ui/dist
+RUN python3 /scripts/fork_ts_client.py && npm run build -- --outDir /ui/dist
 
 
 FROM ${BASE_IMAGE} AS docling-base
@@ -56,16 +59,19 @@ FROM ${BASE_IMAGE} AS docling-base
 USER 0
 
 RUN --mount=type=bind,source=os-packages.txt,target=/tmp/os-packages.txt \
-    dnf -y install --best --nodocs --setopt=install_weak_deps=False dnf-plugins-core && \
-    dnf config-manager --best --nodocs --setopt=install_weak_deps=False --save && \
-    dnf config-manager --enable crb && \
-    dnf -y update && \
-    dnf install -y $(cat /tmp/os-packages.txt) && \
-    dnf -y clean all && \
-    rm -rf /var/cache/dnf
+    microdnf -y update --nodocs --setopt=install_weak_deps=0 && \
+    microdnf -y install --nodocs --setopt=install_weak_deps=0 $(cat /tmp/os-packages.txt) && \
+    microdnf -y clean all && \
+    rm -rf /var/cache/dnf /var/cache/yum
+
+# `microdnf update` may bump the system python3.14 patch version, leaving the base image's venv
+# pyvenv.cfg stale. uv would then try to recreate /opt/app-root (which contains the WORKDIR
+# and cache mounts) and fail. Refresh the venv metadata in place to match the interpreter.
+RUN /usr/bin/python3.14 -m venv --upgrade /opt/app-root && \
+    mkdir -p /opt/app-root/src/.cache && \
+    /usr/bin/fix-permissions /opt/app-root
 
 COPY --from=mimalloc /opt/app-root/src/mimalloc/out/release/libmimalloc.so /usr/local/lib/libmimalloc.so
-RUN /usr/bin/fix-permissions /opt/app-root/src/.cache
 
 ENV TESSDATA_PREFIX=/usr/share/tesseract/tessdata/
 

@@ -49,6 +49,7 @@ function baseCapabilities(apiKeyRequired = false) {
     targets: { allowed: ["inbody"], default: "inbody" },
     output_formats: ["md"],
     image_export_modes: ["embedded"],
+    pipelines: { allowed: ["standard"], default: "standard" },
     limits: {
       max_document_timeout: 600,
       max_images_scale: 2,

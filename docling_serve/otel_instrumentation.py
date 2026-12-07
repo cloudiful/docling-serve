@@ -13,7 +13,7 @@ from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
-from opentelemetry.trace import SpanKind
+from opentelemetry.trace import SpanKind, TraceState, get_current_span
 from opentelemetry.util.types import Attributes
 from prometheus_client import REGISTRY, start_http_server
 from redis import Redis
@@ -27,12 +27,23 @@ logger = logging.getLogger(__name__)
 FILTERED_PATHS = {"/metrics", "/health", "/healthz", "/ready", "/readyz", "/livez"}
 
 
+def _parent_trace_state(parent_context) -> TraceState | None:
+    """Return the tracestate of the parent span, or None if there is no valid parent."""
+    span_context = get_current_span(parent_context).get_span_context()
+    if not span_context.is_valid:
+        return None
+    return span_context.trace_state
+
+
 class HealthMetricsFilterSampler(Sampler):
     """
     Sampler that filters out traces for health and metrics endpoints.
 
     Drops spans for /metrics, /health, /healthz, /readyz, /livez regardless
     of query parameters. All other endpoints are sampled normally (always on).
+
+    The parent's tracestate is carried into the result, as the samplers in the
+    SDK do, so that the W3C tracestate header survives this hop.
     """
 
     def should_sample(
@@ -45,14 +56,16 @@ class HealthMetricsFilterSampler(Sampler):
         links=None,
         trace_state=None,
     ) -> SamplingResult:
+        trace_state = _parent_trace_state(parent_context)
+
         if attributes:
             http_target = attributes.get("http.target") or attributes.get("url.path")
             if http_target:
                 path = str(http_target).split("?")[0]
                 if path in FILTERED_PATHS:
-                    return SamplingResult(Decision.DROP)
+                    return SamplingResult(Decision.DROP, trace_state=trace_state)
 
-        return SamplingResult(Decision.RECORD_AND_SAMPLE)
+        return SamplingResult(Decision.RECORD_AND_SAMPLE, trace_state=trace_state)
 
     def get_description(self) -> str:
         """Return description of the sampler."""
@@ -69,6 +82,7 @@ def setup_otel_instrumentation(
     enable_prometheus: bool = True,
     enable_otlp_metrics: bool = False,
     redis_url: str | None = None,
+    rq_queue_names: list[str] | None = None,
     metrics_port: int | None = None,
     ray_redis_manager=None,
     ray_metrics_refresh_interval: float = 30.0,
@@ -84,6 +98,7 @@ def setup_otel_instrumentation(
         enable_prometheus: Enable Prometheus metrics export
         enable_otlp_metrics: Enable OTLP metrics export (for OTEL collector)
         redis_url: Redis URL for RQ metrics (if using RQ engine)
+        rq_queue_names: RQ queues to always report metrics for, even when empty
         metrics_port: If set, start a separate HTTP server on this port for /metrics
         ray_redis_manager: RedisStateManager instance for Ray metrics (if using Ray engine)
         ray_metrics_refresh_interval: Seconds between Ray tenant metrics refreshes
@@ -146,7 +161,7 @@ def setup_otel_instrumentation(
     if redis_url and enable_prometheus:
         logger.info(f"Registering RQ metrics collector for Redis at {redis_url}")
         connection = Redis.from_url(redis_url)
-        REGISTRY.register(RQCollector(connection))
+        REGISTRY.register(RQCollector(connection, queue_names=rq_queue_names or []))
 
     # Register Ray metrics if RedisStateManager is provided
     if ray_redis_manager and enable_prometheus:

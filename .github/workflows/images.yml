@@ -22,6 +22,7 @@ jobs:
         run: echo "matrix=$(jq -c . .github/image-matrix.json)" >> "$GITHUB_OUTPUT"
 
   build_and_publish_images:
+    if: github.repository == 'docling-project/docling-serve'
     name: Build and push ${{ matrix.spec.name }} container image to GHCR and QUAY
     needs: prepare
     strategy:
@@ -42,4 +43,5 @@ jobs:
       ghcr_image_name: ${{ matrix.spec.name }}
       quay_image_name: ${{ matrix.spec.name }}
       platforms: ${{ matrix.spec.platforms }}
+      alias_image_name: ${{ matrix.spec.alias || '' }}
       tag_latest: ${{ matrix.spec.tag_latest }}

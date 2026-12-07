@@ -12,15 +12,30 @@ from fastapi import Depends, Form
 from fastapi.exceptions import RequestValidationError
 from pydantic import AnyUrl, BaseModel, TypeAdapter, ValidationError
 
+
+def _optional_version(name: str) -> str:
+    """Report the version of a distribution that an install may leave out.
+
+    ``docling-ibm-models`` and ``docling-parse`` are not declared by
+    docling-serve: they arrive through optional extras of docling-slim, and
+    ``models-local`` carries torch with it. The version banner is diagnostics,
+    so an install without one of them has to keep starting.
+    """
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "not installed"
+
+
 DOCLING_VERSIONS = {
     "docling-serve": importlib.metadata.version("docling-serve"),
     "docling-jobkit": importlib.metadata.version("docling-jobkit"),
     "docling": importlib.metadata.version("docling-slim"),
     "docling-core": importlib.metadata.version("docling-core"),
-    "docling-ibm-models": importlib.metadata.version("docling-ibm-models"),
-    "docling-parse": importlib.metadata.version("docling-parse"),
+    "docling-ibm-models": _optional_version("docling-ibm-models"),
+    "docling-parse": _optional_version("docling-parse"),
     "python": f"{sys.implementation.cache_tag} ({platform.python_version()})",
-    "plaform": platform.platform(),
+    "platform": platform.platform(),
 }
 
 
@@ -116,57 +131,36 @@ def _build_form_parameter(
     """Build a single :class:`inspect.Parameter` for *field_name* and record its
     default in *form_defaults* (mutated in place)."""
     annotation = model_field.annotation
-    description = model_field.description
+    required = model_field.is_required()
+    default = model_field.default
+    examples = model_field.examples
 
-    default = (
-        Form(..., description=description, examples=model_field.examples)
-        if model_field.is_required()
-        else Form(
-            model_field.default,
-            examples=model_field.examples,
-            description=description,
-        )
+    # Flatten nested Pydantic models and dict/list fields by accepting them as JSON strings
+    if is_pydantic_model(annotation) or is_json_field(annotation):
+        annotation = str
+
+        def to_json(value: Any) -> str | None:
+            if isinstance(value, BaseModel):
+                value = value.model_dump(mode="json")
+            return None if value is None else json.dumps(value)
+
+        if not required:
+            default = to_json(default)
+        examples = examples and [to_json(ex) for ex in examples]
+
+    if not required:
+        form_defaults[field_name] = default
+
+    form = Form(
+        ... if required else default,
+        description=model_field.description,
+        examples=examples,
     )
-
-    if not model_field.is_required():
-        form_defaults[field_name] = model_field.default
-
-    # Flatten nested Pydantic models by accepting them as JSON strings
-    if is_pydantic_model(annotation):
-        annotation = str
-        form_default = (
-            None
-            if model_field.default is None
-            else json.dumps(model_field.default.model_dump(mode="json"))
-        )
-        form_defaults[field_name] = form_default
-        default = Form(
-            form_default,
-            description=description,
-            examples=None
-            if not model_field.examples
-            else [
-                json.dumps(ex.model_dump(mode="json")) for ex in model_field.examples
-            ],
-        )
-    elif is_json_field(annotation):
-        annotation = str
-        form_default = (
-            None if model_field.default is None else json.dumps(model_field.default)
-        )
-        form_defaults[field_name] = form_default
-        default = Form(
-            form_default,
-            description=description,
-            examples=None
-            if not model_field.examples
-            else [json.dumps(ex) for ex in model_field.examples],
-        )
 
     return inspect.Parameter(
         name=f"{prefix}{field_name}",
         kind=inspect.Parameter.POSITIONAL_ONLY,
-        default=default,
+        default=form,
         annotation=annotation,
     )
 
@@ -251,6 +245,12 @@ def FormDepends(
     return Depends(as_form_func)
 
 
+# Validation errors meaning "this value is not a JSON object" — an unparsable
+# string or a JSON scalar or array — which is the bare-URL form. Any other error
+# came from a well-formed object and names the field that is wrong.
+_NOT_A_JSON_OBJECT = frozenset({"json_invalid", "model_type"})
+
+
 def parse_callback_item(value: str):
     """Decode one ``callbacks`` multipart form field value into a ``CallbackSpec``.
 
@@ -260,23 +260,31 @@ def parse_callback_item(value: str):
     * **Bare URL** - ``https://hook.example.com/done``  (shortcut; headers and ca_cert
       default to their ``CallbackSpec`` defaults)
 
-    The full-JSON path is tried first; a parse failure falls through to the bare-URL
-    interpretation so callers never need to JSON-encode a plain URL.
+    A value that parses as a JSON object is the full form, and its own field
+    errors are reported. Anything else is the bare-URL shortcut, so callers
+    never need to JSON-encode a plain URL.
     """
     # Import here to avoid a hard dependency at module level when callbacks are unused.
     from docling.datamodel.service.callbacks import CallbackSpec
 
     value = value.strip()
     try:
-        return CallbackSpec.model_validate_json(value)
-    except (ValueError, ValidationError):
-        # Treat the raw string as the callback URL.
+        # Only a value that is not a JSON object may fall through to the URL
+        # interpretation. Retrying an object there would discard the errors
+        # naming the offending field and blame the whole value for not being a
+        # URL. Pydantic already reports which of the two cases this is, so it
+        # stays the single parser rather than pre-decoding the string here.
         try:
-            return CallbackSpec(url=AnyUrl(value))
+            return CallbackSpec.model_validate_json(value)
         except ValidationError as e:
-            raise RequestValidationError(
-                _as_validation_errors(e, lambda loc: ("callbacks", *loc))
-            ) from e
+            if any(err["type"] not in _NOT_A_JSON_OBJECT for err in e.errors()):
+                raise
+        # Treat the raw string as the callback URL.
+        return CallbackSpec(url=AnyUrl(value))
+    except ValidationError as e:
+        raise RequestValidationError(
+            _as_validation_errors(e, lambda loc: ("callbacks", *loc))
+        ) from e
 
 
 def _to_list_of_strings(input_value: Union[str, list[str]]) -> list[str]:
