@@ -40,11 +40,14 @@ FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS ui
 
 WORKDIR /ui
 
+RUN apk add --no-cache git python3
+
+COPY scripts/fork_ts_client.py /scripts/fork_ts_client.py
 COPY ui/package.json ui/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 
 COPY ui/ ./
-RUN npm run build -- --outDir /ui/dist
+RUN python3 /scripts/fork_ts_client.py && npm run build -- --outDir /ui/dist
 
 
 FROM ${BASE_IMAGE} AS docling-base
