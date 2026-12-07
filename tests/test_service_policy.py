@@ -27,7 +27,9 @@ from docling.datamodel.service.targets import (
 )
 from docling_jobkit.connectors.connector_factory import SourceConnectorFactory
 from docling_jobkit.connectors.source_processor import BaseSourceProcessor
+from docling_jobkit.convert.manager import SUPPORTED_PIPELINES
 
+from docling_serve.capabilities import build_capabilities
 from docling_serve.datamodel.convert import ConvertDocumentsRequestOptions
 from docling_serve.policy import (
     ALL_SOURCE_TYPES,
@@ -81,6 +83,28 @@ def test_normalize_convert_options_placeholder_disables_images():
     assert normalized.include_page_images is False
 
 
+@pytest.mark.parametrize("include_images", [True, False])
+def test_normalize_convert_options_placeholder_preserves_picture_description_images(
+    include_images: bool,
+):
+    policy = build_service_policy(DoclingServeSettings())
+    options = ConvertDocumentsOptions(
+        image_export_mode="placeholder",
+        include_images=include_images,
+        include_page_images=True,
+        do_picture_description=True,
+    )
+    original = options.model_copy(deep=True)
+
+    normalized = normalize_convert_options(options, policy)
+
+    assert normalized.include_images is include_images
+    assert normalized.include_page_images is False
+    assert normalized.do_picture_description is True
+    assert normalized.image_export_mode == "placeholder"
+    assert options == original
+
+
 def test_normalize_convert_options_preserves_images_for_non_placeholder():
     policy = build_service_policy(DoclingServeSettings())
 
@@ -108,7 +132,7 @@ def test_build_service_policy_allows_custom_ocr_presets():
         )
     )
 
-    assert "korean" in policy.allowed_ocr_presets
+    assert "korean" in policy.stages["ocr"].presets
     validate_convert_options(ConvertDocumentsOptions(ocr_preset="korean"), policy)
 
 
@@ -116,13 +140,93 @@ def test_allowed_ocr_presets_keeps_custom_ocr_presets_selectable():
     policy = build_service_policy(
         DoclingServeSettings(
             allowed_ocr_presets=["rapidocr"],
+            default_ocr_preset="rapidocr",
             custom_ocr_presets={"korean": {"kind": "rapidocr", "lang": ["korean"]}},
         )
     )
 
-    assert policy.allowed_ocr_presets == {"rapidocr", "korean"}
+    assert set(policy.stages["ocr"].presets) == {"default", "rapidocr", "korean"}
     with pytest.raises(HTTPException, match="ocr_preset 'easyocr' is not allowed"):
         validate_convert_options(ConvertDocumentsOptions(ocr_preset="easyocr"), policy)
+
+
+def test_default_ocr_preset_outside_allowed_ocr_presets_fails_startup():
+    with pytest.raises(ValueError, match=r"default_ocr_preset 'auto'.*\['tesseract'\]"):
+        build_service_policy(DoclingServeSettings(allowed_ocr_presets=["tesseract"]))
+
+
+def test_unregistered_default_ocr_preset_fails_startup():
+    with pytest.raises(ValueError, match="default_ocr_preset 'unknown'"):
+        build_service_policy(DoclingServeSettings(default_ocr_preset="unknown"))
+
+
+def test_default_ocr_preset_may_be_a_custom_preset():
+    policy = build_service_policy(
+        DoclingServeSettings(
+            allowed_ocr_presets=[],
+            default_ocr_preset="korean",
+            custom_ocr_presets={"korean": {"kind": "rapidocr", "lang": ["korean"]}},
+        )
+    )
+
+    assert set(policy.stages["ocr"].presets) == {"default", "korean"}
+    validate_convert_options(ConvertDocumentsOptions(ocr_preset="korean"), policy)
+
+
+def test_omitted_ocr_preset_is_accepted_under_a_restricted_allowlist():
+    settings = DoclingServeSettings(
+        allowed_ocr_presets=["tesseract"], default_ocr_preset="tesseract"
+    )
+    policy = build_service_policy(settings)
+
+    # No preset named: the request model carries "auto", which the allowlist
+    # excludes, but what it selects is the configured default.
+    options = normalize_convert_options(ConvertDocumentsOptions(), policy)
+    validate_convert_options(options, policy)
+    ocr = build_capabilities(settings, policy).stages["ocr"]
+    assert ocr.default in [preset.id for preset in ocr.presets]
+
+
+def test_normalize_sends_an_omitted_ocr_preset_as_the_default_alias():
+    policy = build_service_policy(
+        DoclingServeSettings(
+            allowed_ocr_presets=["tesseract"], default_ocr_preset="tesseract"
+        )
+    )
+
+    options = normalize_convert_options(ConvertDocumentsOptions(), policy)
+    assert options.ocr_preset == "default"
+
+    # An explicit "auto" is a client choice: keep it, and reject it.
+    explicit = normalize_convert_options(
+        ConvertDocumentsOptions(ocr_preset="auto"), policy
+    )
+    assert explicit.ocr_preset == "auto"
+    with pytest.raises(HTTPException, match="ocr_preset 'auto' is not allowed"):
+        validate_convert_options(explicit, policy)
+
+
+def test_deprecated_ocr_engine_counts_as_naming_a_preset():
+    policy = build_service_policy(DoclingServeSettings(default_ocr_preset="tesseract"))
+
+    # ocr_engine is copied into ocr_preset without joining model_fields_set, so
+    # an explicit ocr_engine="auto" must not be mistaken for an omitted preset.
+    options = ConvertDocumentsOptions(ocr_engine="auto")
+    assert normalize_convert_options(options, policy).ocr_preset == "auto"
+
+
+def test_ocr_preset_default_alias_is_accepted():
+    settings = DoclingServeSettings(
+        allowed_ocr_presets=["tesseract"], default_ocr_preset="tesseract"
+    )
+    policy = build_service_policy(settings)
+
+    # jobkit keeps its "default" alias registered through any allowlist.
+    validate_convert_options(ConvertDocumentsOptions(ocr_preset="default"), policy)
+    validate_convert_options(
+        ConvertDocumentsOptions(ocr_preset="default"),
+        build_service_policy(DoclingServeSettings()),
+    )
 
 
 def test_validate_convert_options_rejects_timeout_above_policy():
@@ -191,6 +295,90 @@ def test_validate_convert_options_allows_images_scale_at_policy_cap():
     policy = build_service_policy(DoclingServeSettings(max_images_scale=2.0))
 
     validate_convert_options(ConvertDocumentsOptions(images_scale=2.0), policy)
+
+
+def test_build_service_policy_allows_supported_pipelines_by_default():
+    policy = build_service_policy(DoclingServeSettings())
+
+    assert policy.allowed_pipelines == {p.value for p in SUPPORTED_PIPELINES}
+    assert policy.default_pipeline == "standard"
+
+
+def test_default_pipeline_outside_allowed_pipelines_fails_startup():
+    with pytest.raises(ValueError, match=r"default_pipeline 'standard'.*\['vlm'\]"):
+        build_service_policy(DoclingServeSettings(allowed_pipelines=["vlm"]))
+
+
+# `asr` exists in docling but jobkit cannot dispatch it, so every request
+# would fail; it must be rejected at startup like an unknown name.
+@pytest.mark.parametrize("pipeline", ["asr", "VLM", "unknown"])
+def test_unsupported_allowed_pipeline_fails_startup(pipeline):
+    with pytest.raises(ValueError, match=rf"allowed_pipelines.*{pipeline}"):
+        build_service_policy(
+            DoclingServeSettings(allowed_pipelines=[pipeline], default_pipeline="vlm")
+        )
+
+
+def test_unsupported_default_pipeline_fails_startup():
+    with pytest.raises(ValueError, match="default_pipeline 'asr'"):
+        build_service_policy(DoclingServeSettings(default_pipeline="asr"))
+
+
+def test_validate_convert_options_accepts_omitted_pipeline():
+    policy = build_service_policy(
+        DoclingServeSettings(allowed_pipelines=["vlm"], default_pipeline="vlm")
+    )
+
+    # jobkit resolves the omitted pipeline to the default, which is allowed.
+    validate_convert_options(
+        normalize_convert_options(ConvertDocumentsOptions(), policy), policy
+    )
+
+
+def test_validate_convert_options_rejects_disallowed_pipeline():
+    policy = build_service_policy(
+        DoclingServeSettings(allowed_pipelines=["vlm"], default_pipeline="vlm")
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_convert_options(ConvertDocumentsOptions(pipeline="standard"), policy)
+
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.detail == (
+        "pipeline 'standard' is not allowed. Allowed values: ['vlm']."
+    )
+
+
+def test_validate_convert_options_allows_configured_pipeline():
+    policy = build_service_policy(
+        DoclingServeSettings(allowed_pipelines=["vlm"], default_pipeline="vlm")
+    )
+
+    validate_convert_options(ConvertDocumentsOptions(pipeline="vlm"), policy)
+
+
+def test_pipeline_settings_reach_the_converter_manager(monkeypatch):
+    from docling_serve import orchestrator_factory
+
+    settings = orchestrator_factory.docling_serve_settings
+    monkeypatch.setattr(settings, "default_pipeline", "vlm")
+    monkeypatch.setattr(settings, "allowed_pipelines", ["vlm"])
+
+    config = orchestrator_factory._build_cm_config()
+
+    assert config.default_pipeline == "vlm"
+    assert config.allowed_pipelines == ["vlm"]
+
+
+def test_capabilities_report_allowed_and_default_pipeline():
+    settings = DoclingServeSettings(
+        allowed_pipelines=["vlm", "standard"], default_pipeline="vlm"
+    )
+
+    capabilities = build_capabilities(settings, build_service_policy(settings))
+
+    assert capabilities.pipelines.allowed == ["standard", "vlm"]
+    assert capabilities.pipelines.default == "vlm"
 
 
 def test_convert_sources_request_rejects_s3_inputs_at_model_layer():
@@ -402,6 +590,43 @@ def test_validate_batch_convert_request_allows_http_source_with_s3_target():
     validate_batch_convert_request(request, policy)
 
 
+@pytest.mark.parametrize("payload", [{}, {"targets": []}])
+def test_validate_batch_convert_request_rejects_expandable_source_without_target(
+    payload,
+):
+    """An omitted target leaves nowhere for an expanded bucket to be written.
+
+    `target` and `targets` are both optional on the batch model, so the
+    effective target list can be empty and the pairing check has to run on
+    that case too.
+    """
+    policy = build_service_policy(DoclingServeSettings())
+    request = BatchConvertSourcesRequest(
+        sources=[
+            S3SourceRequest(
+                endpoint="s3.example.com",
+                access_key="key",
+                secret_key="secret",
+                bucket="incoming",
+            )
+        ],
+        **payload,
+    )
+
+    with pytest.raises(HTTPException, match="require a storage target"):
+        validate_batch_convert_request(request, policy)
+
+
+def test_validate_batch_convert_request_allows_non_expandable_source_without_target():
+    """Only expandable sources need a target; file/http must stay accepted."""
+    policy = build_service_policy(DoclingServeSettings())
+    request = BatchConvertSourcesRequest(
+        sources=[HttpSourceRequest(url="https://example.com/test.pdf", headers={})]
+    )
+
+    validate_batch_convert_request(request, policy)
+
+
 @pytest.mark.parametrize(
     "target",
     [
@@ -598,3 +823,33 @@ def test_validate_batch_convert_request_rejects_disallowed_source_type():
 
     with pytest.raises(HTTPException, match="source kind 's3' is not allowed"):
         validate_batch_convert_request(request, policy)
+
+
+@pytest.mark.parametrize("allowed", [["tesseract"], None])
+def test_omitted_ocr_preset_reaches_the_converter_as_the_configured_default(allowed):
+    from docling.datamodel.pipeline_options import TesseractCliOcrOptions
+    from docling_jobkit.convert.manager import (
+        DoclingConverterManager,
+        DoclingConverterManagerConfig,
+    )
+
+    settings = DoclingServeSettings(
+        allowed_ocr_presets=allowed, default_ocr_preset="tesseract"
+    )
+    policy = build_service_policy(settings)
+    manager = DoclingConverterManager(
+        DoclingConverterManagerConfig(
+            allowed_ocr_presets=allowed, default_ocr_preset="tesseract"
+        )
+    )
+
+    options = normalize_convert_options(ConvertDocumentsOptions(), policy)
+    validate_convert_options(options, policy)
+    assert isinstance(manager._parse_ocr_options(options), TesseractCliOcrOptions)
+
+
+def test_normalize_keeps_auto_preset_with_ocr_custom_config():
+    policy = build_service_policy(DoclingServeSettings(default_ocr_preset="tesseract"))
+    options = ConvertDocumentsOptions(ocr_custom_config={"kind": "tesseract"})
+
+    assert normalize_convert_options(options, policy).ocr_preset == "auto"

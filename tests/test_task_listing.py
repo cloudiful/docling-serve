@@ -8,7 +8,6 @@ model downloads and converter startup; OTEL setup is patched.
 
 import datetime
 import json
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -32,9 +31,10 @@ from docling_jobkit.orchestrators.rq.orchestrator import _decode_stored_task
 
 from docling_serve import app as app_module
 from docling_serve.capabilities import build_capabilities
+from docling_serve.policy import build_service_policy
 from docling_serve.settings import DoclingServeSettings, docling_serve_settings
 
-_T0 = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+_T0 = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
 
 
 def _at(seconds: int) -> datetime.datetime:
@@ -124,21 +124,13 @@ def test_listing_is_disabled_by_default(monkeypatch) -> None:
 
 
 def test_capabilities_report_the_configured_listing_availability() -> None:
-    policy = SimpleNamespace(
-        artifact_storage_enabled=False,
-        allowed_source_types=frozenset(),
-        allowed_target_types=frozenset(),
-        allowed_image_export_modes=frozenset(),
-    )
+    disabled_settings = DoclingServeSettings(enable_task_listing=False)
+    enabled_settings = DoclingServeSettings(enable_task_listing=True)
     disabled = build_capabilities(
-        DoclingServeSettings(enable_task_listing=False),
-        policy,
-        manager=SimpleNamespace(),
+        disabled_settings, build_service_policy(disabled_settings)
     )
     enabled = build_capabilities(
-        DoclingServeSettings(enable_task_listing=True),
-        policy,
-        manager=SimpleNamespace(),
+        enabled_settings, build_service_policy(enabled_settings)
     )
 
     assert disabled.features.task_listing is False
