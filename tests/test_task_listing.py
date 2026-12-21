@@ -15,6 +15,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from docling.datamodel.service.tasks import TaskType
+from docling_jobkit.convert.manager import (
+    DoclingConverterManager,
+    DoclingConverterManagerConfig,
+)
 from docling_jobkit.datamodel.task import validate_task
 from docling_jobkit.datamodel.task_listing import (
     ActiveTaskItem,
@@ -65,7 +69,9 @@ def _make_task(
 def _local_orchestrator(tmp_path, tasks: dict) -> LocalOrchestrator:
     orchestrator = LocalOrchestrator(
         config=LocalOrchestratorConfig(scratch_dir=tmp_path, enable_task_listing=True),
-        converter_manager=None,  # type: ignore[arg-type]  # listing never touches converters
+        converter_manager=DoclingConverterManager(
+            DoclingConverterManagerConfig(allow_external_plugins=False)
+        ),
     )
     orchestrator.tasks = tasks
     # Fail-fast guard: listing must never start converters. Any accidental
