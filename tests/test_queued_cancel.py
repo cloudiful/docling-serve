@@ -376,8 +376,10 @@ def test_deferred_external_cancel_during_sync_wait_returns_409(
 
 def test_cancelled_task_is_excluded_from_active_list(monkeypatch, tmp_path) -> None:
     """Cancel over HTTP, then prove the listing omits it but keeps the peer."""
-    from types import SimpleNamespace
-
+    from docling_jobkit.convert.manager import (
+        DoclingConverterManager,
+        DoclingConverterManagerConfig,
+    )
     from docling_jobkit.orchestrators.local.orchestrator import (
         LocalOrchestrator,
         LocalOrchestratorConfig,
@@ -390,8 +392,8 @@ def test_cancelled_task_is_excluded_from_active_list(monkeypatch, tmp_path) -> N
         config=LocalOrchestratorConfig(scratch_dir=tmp_path, enable_task_listing=True),
         # Enqueue validates sources against this flag; conversion never runs
         # here because the TestClient never enters lifespan/process_queue.
-        converter_manager=SimpleNamespace(  # type: ignore[arg-type]
-            config=SimpleNamespace(allow_external_plugins=False)
+        converter_manager=DoclingConverterManager(
+            DoclingConverterManagerConfig(allow_external_plugins=False)
         ),
     )
     monkeypatch.setattr(docling_serve_settings, "enable_task_listing", True)
